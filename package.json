@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts",
+    "trial": "node --env-file-if-exists=.env scripts/trial.ts",
     "test": "node --test --test-timeout=30000 \"test/*.test.ts\"",
     "check": "tsc"
   },
