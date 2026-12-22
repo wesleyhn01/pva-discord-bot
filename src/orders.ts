@@ -102,6 +102,42 @@ export class Orders {
     this.#hooks.changed();
   }
 
+  /** What another code on the same number would cost, which is usually nothing. */
+  async quoteReuse(id: number, actor: Actor): Promise<{ order: Order; cost: number }> {
+    const order = this.#ownOrder(id, actor);
+    if (order.state !== 'code') throw new Problem('gone');
+    let cost: number;
+    try {
+      cost = await this.#pva.reusePrice(order.remoteId!);
+    } catch (error) {
+      throw this.#explain(error);
+    }
+    if (cost > 0) this.#checkBuyingAllowed();
+    return { order, cost };
+  }
+
+  async reuse(id: number, actor: Actor, shownCost: number): Promise<void> {
+    const { order, cost } = await this.quoteReuse(id, actor);
+    if (exceeds(cost, shownCost)) throw new Problem('price', { price: cost });
+    if (!this.#store.changeOrder(id, ['code'], { state: 'reusing', lastReuseCost: cost })) throw new Problem('gone');
+
+    try {
+      const remote = await this.#pva.reuse(order.remoteId!, randomUUID());
+      this.#startReuse(id, remote.endsAt, remote.amount);
+    } catch (error) {
+      const kind = error instanceof PvaError ? error.kind : null;
+      const settled = kind === 'uncertain' && await this.#settleReuse(order);
+      if (!settled) {
+        const canReuse = order.canReuse && kind !== 'refused';
+        this.#store.changeOrder(id, ['reusing'], { state: 'code', lastReuseCost: order.lastReuseCost, canReuse }, 'edit');
+        this.#hooks.changed();
+        throw this.#explain(error);
+      }
+    }
+    const { lastReuseCost } = this.#store.order(id);
+    this.#hooks.log(`🔁 **${actor.name}** reused ${label(order)} · ${lastReuseCost ? money(lastReuseCost) : 'free'}`);
+  }
+
   finish(id: number, actor: Actor): Order {
     const order = this.#ownOrder(id, actor);
     if (!this.#close(order, 'done')) throw new Problem('gone');
@@ -121,6 +157,14 @@ export class Orders {
     const newCodes = remote.codes.filter((code) => !order.seenCodes.includes(code.id));
     if (newCodes.length) return this.#receive(order, remote, newCodes);
 
+    const now = Date.now();
+    const endsAt = remote.endsAt || order.endsAt;
+    if (order.state === 'waiting' && order.reuseCount) {
+      // PVADeals caches answers for a few seconds, so this one may be from before the reuse.
+      if (remote.status === 'COMPLETED' && now < order.windowStart + 15 * SECOND) return;
+      if (remote.status === 'TIMEOUT' || (remote.status === 'COMPLETED' && now > endsAt)) return this.#endUnusedReuse(order);
+    }
+
     if (order.state === 'waiting' && remote.status === 'FLAGGED') {
       this.#close(order, 'refunded');
       this.#hooks.log(`↩️ ${label(order)} was refunded · ${money(order.price)}`);
@@ -134,14 +178,12 @@ export class Orders {
       return;
     }
 
-    const now = Date.now();
-    const endsAt = remote.endsAt || order.endsAt;
     if (order.state === 'code' && now > endsAt) {
       this.#close(order, 'done');
       return;
     }
     if (now > endsAt + 30 * MINUTE) {
-      this.#close(order, 'expired');
+      this.#close(order, order.reuseCount ? 'done' : 'expired');
       this.#hooks.alert(`${label(order)} ended 30 minutes ago, but PVADeals still lists it as active. Check on their website that it was refunded.`);
       return;
     }
@@ -163,6 +205,9 @@ export class Orders {
     }
     // If the refund did go through, the next check notices.
     for (const { id } of this.#store.ordersIn('refunding')) this.#store.changeOrder(id, ['refunding'], { state: 'waiting' });
+    for (const order of this.#store.ordersIn('reusing')) {
+      if (!await this.#settleReuse(order)) this.#store.changeOrder(order.id, ['reusing'], { state: 'code' }, 'edit');
+    }
     await this.settleUnknown();
   }
 
@@ -267,7 +312,7 @@ export class Orders {
   }
 
   #offerSwap(order: Order, now: number): void {
-    if (order.state !== 'waiting' || order.swapOffer !== 'none') return;
+    if (order.state !== 'waiting' || order.swapOffer !== 'none' || order.reuseCount) return;
     if (now < order.startedAt + this.#store.timing(order.serviceId, now).offerSwapAfterMs) return;
     // Without a refund there is nothing to decide, so the buyer isn't pinged.
     this.#store.changeOrder(
@@ -277,7 +322,8 @@ export class Orders {
   }
 
   async #refund(order: Order, actor: Actor): Promise<void> {
-    if (!this.#store.changeOrder(order.id, ['waiting'], { state: 'refunding' })) throw new Problem('gone');
+    // A reused number already delivered a code, so it can't be refunded.
+    if (order.reuseCount || !this.#store.changeOrder(order.id, ['waiting'], { state: 'refunding' })) throw new Problem('gone');
 
     let remote: RemoteOrder;
     try {
@@ -317,6 +363,40 @@ export class Orders {
     const problem = this.#explain(error);
     const known = problem instanceof Problem && (problem.kind === 'refused' || problem.kind === 'blocked');
     return known ? problem : new Problem('refundUnconfirmed');
+  }
+
+  #startReuse(id: number, endsAt: number, cost: number): void {
+    const now = Date.now();
+    const order = this.#store.order(id);
+    this.#store.changeOrder(id, ['reusing'], {
+      state: 'waiting',
+      code: '',
+      sms: '',
+      windowStart: now,
+      endsAt: endsAt || now + 5 * MINUTE,
+      reuseCount: order.reuseCount + 1,
+      reuseTotal: order.reuseTotal + cost,
+      lastReuseCost: cost,
+      canRefund: false,
+      canReuse: false,
+    }, 'edit');
+    this.#hooks.changed();
+    if (cost) this.#hooks.balanceChanged();
+  }
+
+  /** Finds out whether an unconfirmed reuse went through. */
+  async #settleReuse({ id, remoteId }: Order): Promise<boolean> {
+    const remote = await this.#pva.order(remoteId!).catch(() => null);
+    if (remote?.status !== 'RESERVED') return false;
+    this.#startReuse(id, remote.endsAt, this.#store.order(id).lastReuseCost);
+    return true;
+  }
+
+  /** PVADeals returns the fee when a reuse gets no code. */
+  #endUnusedReuse(order: Order): void {
+    this.#store.changeOrder(order.id, ['waiting'], { reuseTotal: order.reuseTotal - order.lastReuseCost });
+    this.#close(order, 'done');
+    if (order.lastReuseCost) this.#hooks.balanceChanged();
   }
 
   /** Ends an order and forgets its code. Returns false if it had already ended. */

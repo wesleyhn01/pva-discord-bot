@@ -286,6 +286,54 @@ test('says the old number was refunded when its replacement cannot be bought', a
   assert.equal(store.order(id).state, 'refunded');
 });
 
+async function buyWithCode() {
+  const order = await buy();
+  fake.deliverCode(order.remoteId!, '1111');
+  await checker.run();
+  return { id: order.id, remoteId: order.remoteId! };
+}
+
+test('reuses a number for a second code', async () => {
+  const { id, remoteId } = await buyWithCode();
+  await orders.reuse(id, sam, 0);
+  assert.deepEqual([store.order(id).state, store.order(id).code], ['waiting', '']);
+  await assert.rejects(orders.refund(id, sam), kind('gone'));
+
+  fake.deliverCode(remoteId, '2222');
+  await checker.run();
+  const order = store.order(id);
+  assert.deepEqual([order.state, order.code, order.seenCodes.length], ['code', '2222', 2]);
+});
+
+test('asks again when a reuse is no longer free, and takes the fee back if no code comes', async () => {
+  const { id, remoteId } = await buyWithCode();
+  fake.reuseCost = 0.05;
+  await assert.rejects(orders.reuse(id, sam, 0), kind('price'));
+  await orders.reuse(id, sam, 0.05);
+  assert.equal(store.order(id).reuseTotal, 0.05);
+  assert.match(logs.at(-1)!, /reused .* \$0\.05/);
+
+  store.changeOrder(id, ['waiting'], { windowStart: Date.now() - MINUTE });
+  fake.expire(remoteId);
+  await checker.run();
+  assert.deepEqual([store.order(id).state, store.order(id).reuseTotal], ['done', 0]);
+});
+
+test('continues a reuse that PVADeals never confirmed', async () => {
+  const { id } = await buyWithCode();
+  fake.reuseCost = 0.05;
+  fake.plan({ request: 'POST /reuse', lost: true }, { request: 'POST /reuse', status: 409 });
+  await orders.reuse(id, sam, 0.05);
+  assert.deepEqual([store.order(id).state, store.order(id).reuseTotal], ['waiting', 0.05]);
+});
+
+test('keeps the code when a reuse is refused', async () => {
+  const { id } = await buyWithCode();
+  fake.plan({ request: 'POST /reuse', status: 422 });
+  await assert.rejects(orders.reuse(id, sam, 0), kind('refused'));
+  assert.deepEqual([store.order(id).state, store.order(id).code, store.order(id).canReuse], ['code', '1111', false]);
+});
+
 test('finds codes in messages', () => {
   assert.equal(findCode('G-123456 is your code'), 'G-123456');
   assert.equal(findCode('Your code is 123 456.'), '123456');
