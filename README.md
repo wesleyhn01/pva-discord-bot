@@ -25,3 +25,5 @@ Requires Node.js 24 or newer, which runs the TypeScript directly. Follow the [se
 | `npm run check` | Check the types |
 
 Admins manage the bot in Discord with `/favourite add`, `/favourite remove`, `/usage`, `/pause`, `/resume` and `/panel`.
+
+The [design notes](docs/design.md) explain how it works and why.
