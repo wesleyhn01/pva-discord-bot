@@ -1,6 +1,8 @@
 import type { Service } from './pvadeals.ts';
 
 export type ProblemKind =
+  | 'notYours' // someone else's number
+  | 'gone' // the number has moved on since the button was shown
   | 'paused' // an admin paused buying
   | 'cooldown' // too many failed purchases
   | 'price' // costs more than the person agreed to
@@ -15,6 +17,7 @@ export type ProblemKind =
   | 'repeat'; // this button press was already handled
 
 interface Details {
+  buyer?: string;
   service?: Service;
   price?: number;
   balance?: number;

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import { FakePvaDeals } from '../scripts/fake-pvadeals.ts';
-import { Orders } from '../src/orders.ts';
+import { Checker } from '../src/checker.ts';
+import { findCode, Orders } from '../src/orders.ts';
 import type { Problem, ProblemKind } from '../src/problem.ts';
 import { PvaDeals } from '../src/pvadeals.ts';
 import { Store } from '../src/store.ts';
@@ -15,6 +16,7 @@ let fake: FakePvaDeals;
 let pva: PvaDeals;
 let store: Store;
 let orders: Orders;
+let checker: Checker;
 let logs: string[];
 let alerts: string[];
 let clicks = 0;
@@ -32,6 +34,7 @@ beforeEach(async () => {
     alert: (text: string) => void alerts.push(text),
   };
   orders = new Orders(pva, store, hooks, 0);
+  checker = new Checker(pva, store, orders);
 });
 afterEach(async () => {
   store.close();
@@ -133,4 +136,79 @@ test('finishes interrupted purchases after a restart', async () => {
   assert.equal(store.order(recent.id).state, 'waiting');
   assert.equal(store.order(old.id).state, 'failed');
   assert.equal(fake.orders.length, 2);
+});
+
+test('delivers a code once and keeps it out of the log', async () => {
+  const { id, remoteId } = await buy();
+  fake.deliverCode(remoteId!, '2200');
+  await checker.run();
+  const { version } = store.order(id);
+  await checker.run(Date.now() + MINUTE);
+  const order = store.order(id);
+  assert.deepEqual([order.state, order.code, order.repost], ['code', '2200', true]);
+  assert.equal(order.version, version);
+  assert.doesNotMatch(logs.join(), /2200/);
+});
+
+test('delivers a second code to the same number', async () => {
+  const { id, remoteId } = await buy();
+  fake.deliverCode(remoteId!, '1111');
+  await checker.run();
+  fake.deliverCode(remoteId!, '2222');
+  await checker.run(Date.now() + MINUTE);
+  assert.equal(store.order(id).code, '2222');
+});
+
+test('forgets the code when a number is finished', async () => {
+  const { id, remoteId } = await buy();
+  fake.deliverCode(remoteId!, '2200');
+  await checker.run();
+  assert.throws(() => orders.finish(id, alex), kind('notYours'));
+  orders.finish(id, sam);
+  const order = store.order(id);
+  assert.deepEqual([order.state, order.code, order.sms], ['done', '', '']);
+  assert.throws(() => orders.finish(id, sam), kind('gone'));
+});
+
+test('reports the refund when a number runs out unused', async () => {
+  const { id, remoteId } = await buy();
+  fake.expire(remoteId!);
+  await checker.run();
+  assert.equal(store.order(id).state, 'expired');
+  assert.match(logs.at(-1)!, /No code for Airbnb .* \$0\.09 refunded/);
+  assert.deepEqual(store.usage('UTC'), []);
+});
+
+test('delivers codes while paused', async () => {
+  const { id, remoteId } = await buy();
+  orders.setPaused(true, jordan);
+  fake.deliverCode(remoteId!, '7777');
+  await checker.run();
+  assert.equal(store.order(id).code, '7777');
+});
+
+test('finds 30 codes in 4 rounds without exceeding the request limit', async () => {
+  for (let i = 0; i < 30; i++) await buy();
+  for (const order of fake.orders) fake.deliverCode(order._id, '1234');
+  for (let round = 0; round < 4; round++) await checker.run(Date.now() + round * 5_000);
+  assert.equal(store.ordersIn('code').length, 30);
+  assert.ok(fake.count('GET /request/') <= 4 * 8);
+});
+
+test('stops checking for as long as PVADeals asks', async () => {
+  await buy();
+  fake.plan({ request: 'GET /request/', status: 429, retryAfter: 30 });
+  const now = Date.now();
+  await checker.run(now);
+  await checker.run(now + 29_000);
+  assert.equal(fake.count('GET /request/'), 1);
+  await checker.run(now + 31_000);
+  assert.equal(fake.count('GET /request/'), 2);
+});
+
+test('finds codes in messages', () => {
+  assert.equal(findCode('G-123456 is your code'), 'G-123456');
+  assert.equal(findCode('Your code is 123 456.'), '123456');
+  assert.equal(findCode('Use 4821 to sign in'), '4821');
+  assert.equal(findCode('Welcome!'), '');
 });

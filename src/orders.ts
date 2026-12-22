@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { money, phoneNumber } from './format.ts';
 import { Problem } from './problem.ts';
-import { type PvaDeals, PvaError, type RemoteOrder, type Service } from './pvadeals.ts';
+import { type PvaDeals, PvaError, type RemoteCode, type RemoteOrder, type Service } from './pvadeals.ts';
 import type { Order, Store } from './store.ts';
 
 export interface Actor {
@@ -69,9 +69,56 @@ export class Orders {
     return this.#enqueue(order);
   }
 
+  finish(id: number, actor: Actor): Order {
+    const order = this.#ownOrder(id, actor);
+    if (!this.#close(order, 'done')) throw new Problem('gone');
+    return order;
+  }
+
   setPaused(paused: boolean, actor: Actor): void {
     this.#store.paused = paused;
     this.#hooks.log(paused ? `⏸️ **${actor.name}** paused buying` : `▶️ **${actor.name}** resumed buying`);
+  }
+
+  /** Brings an order up to date with what PVADeals says about it. */
+  update(id: number, remote: RemoteOrder): void {
+    const order = this.#store.order(id);
+    if (order.state !== 'waiting' && order.state !== 'code') return;
+
+    const newCodes = remote.codes.filter((code) => !order.seenCodes.includes(code.id));
+    if (newCodes.length) return this.#receive(order, remote, newCodes);
+
+    if (order.state === 'waiting' && remote.status === 'FLAGGED') {
+      this.#close(order, 'refunded');
+      this.#hooks.log(`↩️ ${label(order)} was refunded · ${money(order.price)}`);
+      this.#hooks.balanceChanged();
+      return;
+    }
+    if (order.state === 'waiting' && remote.status === 'TIMEOUT') {
+      this.#close(order, 'expired');
+      this.#hooks.log(`⌛ No code for ${label(order)}, ${money(order.price)} refunded`);
+      this.#hooks.balanceChanged();
+      return;
+    }
+
+    const now = Date.now();
+    const endsAt = remote.endsAt || order.endsAt;
+    if (order.state === 'code' && now > endsAt) {
+      this.#close(order, 'done');
+      return;
+    }
+    if (now > endsAt + 30 * MINUTE) {
+      this.#close(order, 'expired');
+      this.#hooks.alert(`${label(order)} ended 30 minutes ago, but PVADeals still lists it as active. Check on their website that it was refunded.`);
+      return;
+    }
+
+    const { canRefund, canReuse } = remote;
+    const number = remote.number || order.number;
+    if (number !== order.number || endsAt !== order.endsAt || canRefund !== order.canRefund || canReuse !== order.canReuse) {
+      this.#store.changeOrder(id, ['waiting', 'code'], { number, endsAt, canRefund, canReuse }, 'edit');
+      this.#hooks.changed();
+    }
   }
 
   /** Continues whatever was interrupted when the bot last stopped. */
@@ -166,6 +213,37 @@ export class Orders {
     return order;
   }
 
+  #receive(order: Order, remote: RemoteOrder, newCodes: RemoteCode[]): void {
+    const now = Date.now();
+    const latest = newCodes[0]!;
+    const arrivedAt = Math.min(latest.createdAt || now, now);
+    this.#store.changeOrder(order.id, ['waiting', 'code'], {
+      state: 'code',
+      code: latest.pin || findCode(latest.message),
+      sms: latest.message,
+      seenCodes: [...order.seenCodes, ...newCodes.map((code) => code.id)],
+      firstCodeAt: order.firstCodeAt ?? Math.max(arrivedAt, order.startedAt),
+      endsAt: remote.endsAt || order.endsAt,
+      canRefund: false,
+      canReuse: remote.canReuse,
+    }, 'repost');
+    this.#hooks.changed();
+  }
+
+  /** Ends an order and forgets its code. Returns false if it had already ended. */
+  #close(order: Order, state: 'done' | 'refunded' | 'expired'): boolean {
+    const closed = this.#store.changeOrder(order.id, ['waiting', 'code'], { state, code: '', sms: '' }, 'edit');
+    if (closed) this.#hooks.changed();
+    return closed;
+  }
+
+  #ownOrder(id: number, actor: Actor): Order {
+    const order = this.#store.findOrder(id);
+    if (!order) throw new Problem('gone');
+    if (order.buyerId !== actor.id && !actor.isAdmin) throw new Problem('notYours', { buyer: order.buyerName });
+    return order;
+  }
+
   async #lookUp(serviceId: string): Promise<{ service: Service; balance: number }> {
     this.#checkBuyingAllowed();
     let service: Service;
@@ -210,4 +288,11 @@ export class Orders {
         return new Problem('unreachable');
     }
   }
+}
+
+/** PVADeals usually picks out the code itself. This covers the messages where it doesn't. */
+export function findCode(message: string): string {
+  const spaced = message.match(/(?<![\d.])\d{3}[- ]\d{3}(?!\d)/)?.[0];
+  if (spaced) return spaced.replace(/\D/g, '');
+  return message.match(/\b(?:[A-Z]{1,3}-)?\d{4,8}\b/)?.[0] ?? '';
 }
