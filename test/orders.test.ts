@@ -124,10 +124,13 @@ test('does not buy while paused', async () => {
   assert.equal(fake.orders.length, 1);
 });
 
-test('finishes interrupted purchases after a restart', async () => {
+test('finishes interrupted purchases and refunds after a restart', async () => {
   const interrupted = { buyerId: '1', buyerName: 'Sam', serviceId: 'svc-b', serviceName: 'Website B', price: 0.2 };
   const recent = store.createOrder({ ...interrupted, key: 'recent', click: 'recent' })!;
   const old = store.createOrder({ ...interrupted, key: 'old', click: 'old' }, Date.now() - 10 * MINUTE)!;
+  const refunding = await buy();
+  store.changeOrder(refunding.id, ['waiting'], { state: 'refunding' });
+  await pva.refund(refunding.remoteId!);
   // The recent purchase had already reached PVADeals.
   await pva.purchase('svc-b', 'recent');
 
@@ -135,7 +138,9 @@ test('finishes interrupted purchases after a restart', async () => {
   await buy();
   assert.equal(store.order(recent.id).state, 'waiting');
   assert.equal(store.order(old.id).state, 'failed');
-  assert.equal(fake.orders.length, 2);
+  assert.equal(fake.orders.length, 3);
+  await checker.run();
+  assert.equal(store.order(refunding.id).state, 'refunded');
 });
 
 test('delivers a code once and keeps it out of the log', async () => {
@@ -204,6 +209,81 @@ test('stops checking for as long as PVADeals asks', async () => {
   assert.equal(fake.count('GET /request/'), 1);
   await checker.run(now + 31_000);
   assert.equal(fake.count('GET /request/'), 2);
+});
+
+test('lets only the buyer or an admin refund a number', async () => {
+  const { id } = await buy();
+  await assert.rejects(orders.refund(id, alex), kind('notYours'));
+  await orders.refund(id, jordan);
+  assert.equal(store.order(id).state, 'refunded');
+  assert.match(logs.at(-1)!, /\*\*Jordan\*\* refunded .* for Sam/);
+});
+
+test('refunds once when pressed twice', async () => {
+  const { id } = await buy();
+  await Promise.allSettled([orders.refund(id, sam), orders.refund(id, sam)]);
+  assert.equal(fake.count('POST /flag'), 1);
+  assert.equal(fake.balance.toFixed(2), '42.10');
+});
+
+test('shows a code that arrived just before the refund instead', async () => {
+  const { id, remoteId } = await buy();
+  fake.deliverCode(remoteId!, '4821');
+  await assert.rejects(orders.refund(id, sam), kind('arrived'));
+  assert.equal(store.order(id).code, '4821');
+  assert.equal(fake.count('POST /flag'), 0);
+});
+
+test('keeps the number when a refund is not confirmed', async () => {
+  const { id } = await buy();
+  fake.plan({ request: 'POST /flag', status: 500 });
+  await assert.rejects(orders.refund(id, sam), kind('refundUnconfirmed'));
+  assert.equal(store.order(id).state, 'waiting');
+});
+
+test('offers a swap once, after 4 minutes', async () => {
+  const { id } = await buy();
+  await checker.run();
+  assert.equal(store.order(id).swapOffer, 'none');
+
+  store.changeOrder(id, ['waiting'], { startedAt: Date.now() - 4.1 * MINUTE });
+  await checker.run();
+  assert.deepEqual([store.order(id).swapOffer, store.order(id).repost], ['open', true]);
+
+  orders.keepWaiting(id, sam);
+  await checker.run();
+  assert.equal(store.order(id).swapOffer, 'declined');
+});
+
+test('swaps a number once when pressed twice', async () => {
+  const { id } = await buy();
+  await Promise.allSettled([orders.swap(id, sam), orders.swap(id, sam)]);
+  assert.equal(store.order(id).state, 'refunded');
+  assert.equal(fake.orders.length, 2);
+  assert.equal(fake.balance.toFixed(2), '42.01');
+});
+
+test('buys no replacement when the refund is refused', async () => {
+  fake.allowRefunds = false;
+  const { id } = await buy();
+  await assert.rejects(orders.swap(id, sam), kind('refused'));
+  assert.deepEqual([store.order(id).state, store.order(id).refundRefused], ['waiting', true]);
+  assert.equal(fake.orders.length, 1);
+});
+
+test('shows a higher swap price before refunding anything', async () => {
+  const { id } = await buy();
+  fake.services[0]!.STRprice = 0.3;
+  await assert.rejects(orders.swap(id, sam), kind('price'));
+  assert.deepEqual([store.order(id).state, store.order(id).swapPrice], ['waiting', 0.3]);
+  assert.equal(fake.count('POST /flag'), 0);
+});
+
+test('says the old number was refunded when its replacement cannot be bought', async () => {
+  const { id } = await buy();
+  fake.plan({ request: 'POST /purchase', status: 422, body: { message: 'No numbers are currently available' } });
+  await assert.rejects(orders.swap(id, sam), (error: Problem) => error.kind === 'stock' && error.details.refunded === true);
+  assert.equal(store.order(id).state, 'refunded');
 });
 
 test('finds codes in messages', () => {

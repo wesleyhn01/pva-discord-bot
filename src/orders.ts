@@ -69,6 +69,39 @@ export class Orders {
     return this.#enqueue(order);
   }
 
+  async refund(id: number, actor: Actor): Promise<void> {
+    await this.#refund(this.#ownOrder(id, actor), actor);
+  }
+
+  /** Replaces a number with a new one. Buys only if the refund went through. */
+  async swap(id: number, actor: Actor): Promise<void> {
+    const order = this.#ownOrder(id, actor);
+    const { service, balance } = await this.#lookUp(order.serviceId);
+    if (exceeds(service.price, order.swapPrice)) {
+      this.#store.changeOrder(id, ['waiting'], { swapPrice: service.price }, 'edit');
+      this.#hooks.changed();
+      throw new Problem('price', { service, balance });
+    }
+    const balanceAfterRefund = balance + order.price;
+    if (exceeds(service.price, balanceAfterRefund)) {
+      throw new Problem('funds', { price: service.price, balance: balanceAfterRefund });
+    }
+
+    await this.#refund(order, actor);
+    try {
+      await this.buy({ id: order.buyerId, name: order.buyerName }, order.serviceId, order.swapPrice, `swap-${id}`);
+    } catch (error) {
+      if (error instanceof Problem) throw new Problem(error.kind, { ...error.details, refunded: true });
+      throw error;
+    }
+  }
+
+  keepWaiting(id: number, actor: Actor): void {
+    this.#ownOrder(id, actor);
+    if (!this.#store.changeOrder(id, ['waiting'], { swapOffer: 'declined' }, 'edit')) throw new Problem('gone');
+    this.#hooks.changed();
+  }
+
   finish(id: number, actor: Actor): Order {
     const order = this.#ownOrder(id, actor);
     if (!this.#close(order, 'done')) throw new Problem('gone');
@@ -119,6 +152,7 @@ export class Orders {
       this.#store.changeOrder(id, ['waiting', 'code'], { number, endsAt, canRefund, canReuse }, 'edit');
       this.#hooks.changed();
     }
+    this.#offerSwap({ ...order, canRefund }, now);
   }
 
   /** Continues whatever was interrupted when the bot last stopped. */
@@ -127,6 +161,8 @@ export class Orders {
       if (Date.now() - order.createdAt < MINUTE) this.#enqueue(order).catch(() => {});
       else this.#store.changeOrder(order.id, ['buying'], { state: 'unknown' });
     }
+    // If the refund did go through, the next check notices.
+    for (const { id } of this.#store.ordersIn('refunding')) this.#store.changeOrder(id, ['refunding'], { state: 'waiting' });
     await this.settleUnknown();
   }
 
@@ -230,9 +266,62 @@ export class Orders {
     this.#hooks.changed();
   }
 
+  #offerSwap(order: Order, now: number): void {
+    if (order.state !== 'waiting' || order.swapOffer !== 'none') return;
+    if (now < order.startedAt + this.#store.timing(order.serviceId, now).offerSwapAfterMs) return;
+    // Without a refund there is nothing to decide, so the buyer isn't pinged.
+    this.#store.changeOrder(
+      order.id, ['waiting'], { swapOffer: 'open', refundRefused: !order.canRefund }, order.canRefund ? 'repost' : 'edit',
+    );
+    this.#hooks.changed();
+  }
+
+  async #refund(order: Order, actor: Actor): Promise<void> {
+    if (!this.#store.changeOrder(order.id, ['waiting'], { state: 'refunding' })) throw new Problem('gone');
+
+    let remote: RemoteOrder;
+    try {
+      // A code may have arrived since the last check.
+      remote = await this.#pva.order(order.remoteId!);
+      if (!remote.codes.length) await this.#refundRemote(remote);
+    } catch (error) {
+      const problem = this.#explainRefund(error);
+      if (problem.kind === 'refused') {
+        this.#store.changeOrder(order.id, ['refunding'], { state: 'waiting', refundRefused: true }, 'edit');
+        this.#hooks.changed();
+      } else {
+        this.#store.changeOrder(order.id, ['refunding'], { state: 'waiting' });
+      }
+      throw problem;
+    }
+
+    if (remote.codes.length) {
+      this.#store.changeOrder(order.id, ['refunding'], { state: 'waiting' });
+      this.update(order.id, remote);
+      throw new Problem('arrived');
+    }
+
+    this.#close(order, 'refunded');
+    const owner = actor.id === order.buyerId ? '' : ` for ${order.buyerName}`;
+    this.#hooks.log(`↩️ **${actor.name}** refunded ${label(order)}${owner} · ${money(order.price)}`);
+    this.#hooks.balanceChanged();
+  }
+
+  async #refundRemote(remote: RemoteOrder): Promise<void> {
+    if (remote.status === 'FLAGGED' || remote.status === 'TIMEOUT') return; // already refunded
+    if (remote.status === 'RESERVED' && !remote.canRefund) throw new PvaError('refused', 'Early refund not allowed.');
+    await this.#pva.refund(remote.id);
+  }
+
+  #explainRefund(error: unknown): Problem {
+    const problem = this.#explain(error);
+    const known = problem instanceof Problem && (problem.kind === 'refused' || problem.kind === 'blocked');
+    return known ? problem : new Problem('refundUnconfirmed');
+  }
+
   /** Ends an order and forgets its code. Returns false if it had already ended. */
   #close(order: Order, state: 'done' | 'refunded' | 'expired'): boolean {
-    const closed = this.#store.changeOrder(order.id, ['waiting', 'code'], { state, code: '', sms: '' }, 'edit');
+    const closed = this.#store.changeOrder(order.id, ['waiting', 'refunding', 'code'], { state, code: '', sms: '' }, 'edit');
     if (closed) this.#hooks.changed();
     return closed;
   }

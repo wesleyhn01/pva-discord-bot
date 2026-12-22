@@ -13,6 +13,8 @@ export type ProblemKind =
   | 'unreachable' // PVADeals isn't answering, and nothing was changed
   | 'uncertain' // PVADeals hasn't confirmed the order either way
   | 'notBought' // an unconfirmed order turned out not to exist
+  | 'arrived' // a code came in just before the refund
+  | 'refundUnconfirmed' // PVADeals didn't confirm the refund
   | 'blocked' // PVADeals rejected the key or account
   | 'repeat'; // this button press was already handled
 
@@ -22,6 +24,8 @@ interface Details {
   price?: number;
   balance?: number;
   seconds?: number;
+  /** The old number was refunded, but its replacement couldn't be bought. */
+  refunded?: boolean;
 }
 
 /** Something the person who pressed the button needs to know. */
