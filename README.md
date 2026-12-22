@@ -8,6 +8,7 @@ Requires Node.js 24 or newer, which runs the TypeScript directly.
 
 ```
 npm install
+npm start
 npm test
 npm run check
 ```
