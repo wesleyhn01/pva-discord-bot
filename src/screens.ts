@@ -188,7 +188,7 @@ function receivedCode(order: Order, icons: Icons, now: number): Screen {
   return box('green',
     text(...heading, `-# “${escapeMarkdown(order.sms.slice(0, 600))}”`),
     divider(),
-    text(`-# ${summary(order, icons)}`, `-# ${phoneNumber(order.number)} · ${minutesLeft(order, now)} min left`),
+    text(`-# ${summary(order, icons)}`, `-# ${phoneNumber(order.number)}`, countdown(order, icons, now, 'teal')),
     buttons(...actions));
 }
 
@@ -205,7 +205,11 @@ const cancelButton = (order: Order) => button(Secondary, 'Cancel and refund', `r
 function countdown(order: Order, icons: Icons, now: number, colour: 'teal' | 'amber'): string {
   const minutes = minutesLeft(order, now);
   const share = (order.endsAt - now) / Math.max(order.endsAt - order.windowStart, 1);
-  return `-# ${icons.bar(share, colour)} ${minutes ? `${minutes} min left` : 'Finishing'}`;
+  const bar = icons.bar(share, colour);
+  if (!minutes) return `${bar} **Finishing**`;
+  // Discord shows the end time in each reader's own time zone.
+  const endTime = `<t:${Math.floor(order.endsAt / 1000)}:t>`;
+  return `${bar} **${minutes === 1 ? 'Under 1' : minutes} min left** · ends ${endTime}`;
 }
 
 export function confirmReuse(order: Order, cost: number, icons: Icons): Screen {

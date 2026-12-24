@@ -71,6 +71,18 @@ test('the waiting message says what to do with the number', () => {
   assert.match(shown, /20 min left/);
 });
 
+test('every active message shows a bar with the time left', () => {
+  const plain = new Icons();
+  const active: Partial<Order>[] = [{}, { swapOffer: 'open' }, { refundRefused: true }, { state: 'code', code: '2200' }];
+  const at = (fields: Partial<Order>, minutes: number) => words(screens.orderMessage(order(fields), plain, now + minutes * 60_000));
+  for (const fields of active) {
+    assert.match(at(fields, 0), /▰{10} \*\*20 min left\*\* · ends <t:\d+:t>/);
+    assert.match(at(fields, 10), /▰{5}▱{5} \*\*10 min left/);
+    assert.match(at(fields, 19.5), /▱{10} \*\*Under 1 min left/);
+    assert.match(at(fields, 21), /▱{10} \*\*Finishing/);
+  }
+});
+
 test('the code comes first', () => {
   assert.match(show({ state: 'code', code: '2200', sms: 'x' }).trimStart(), /^# `2200`/);
 });

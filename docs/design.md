@@ -32,6 +32,7 @@ An order goes `buying → waiting → code → done`, or ends as `refunded`, `ex
 - The bot polls every 5 seconds. PVADeals can also push codes, but that needs a public address and has no documented way to verify the sender.
 - At most 8 numbers are opened per round, to stay under 120 requests a minute. With more waiting, the order list shows which ones changed, and the rest take turns.
 - A swap is offered after 4 minutes. Once a website has 20 finished purchases, it is offered when 95% of its codes would have arrived, but always between 2 and 10 minutes.
+- Every active number shows a bar with its time left, redrawn each minute.
 
 ## Privacy
 
